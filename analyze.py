@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """visual-analyzer: offline footage / photo pre-screen. ONE line per clip, full detail as JSON on disk.
 
-  visual-analyze <file|dir|pexels-url> ... [--ask] [--expect japan] [--lib DIR ...] [--json] [--force]
+  visual-analyze <file|dir|url> ... [--ask] [--expect japan] [--lib DIR ...] [--full] [--json] [--force]
+
+Analyses LOCAL files only: videos, images, folders (a folder with a frames source.json from visual-fetch counts as
+one clip). A URL argument is handed to visual-fetch (fetch.py) first, which returns local files (previews by default,
+--full for whole videos); the analyzer never talks to a site itself.
 
 Per clip: traveler-POV score (people at eye level vs crowds/aerials/skylines), people count / largest body / faces,
 solo-kid flag, on-screen text script, dark %, saturation, luma, orientation, best in-point, near-duplicates,
@@ -9,7 +13,7 @@ scene tags; with --ask a local VLM adds a one-line caption + place (+ WRONG-PLAC
 Everything runs locally (Apple Vision, YOLOX-L, SigLIP2-base, Qwen3-VL-2B). Models, speeds, accuracy: README.md,
 RESEARCH.md. Cache: ~/.cache/visual-analyzer/ (one JSON per clip, keyed by name + path).
 """
-import argparse, glob, hashlib, json, os, re, subprocess, sys, tempfile, urllib.request
+import argparse, glob, hashlib, json, os, re, subprocess, sys, tempfile
 import numpy as np
 
 HERE = os.path.dirname(os.path.realpath(__file__))
@@ -35,7 +39,6 @@ SIGLIP_MODEL = os.path.join(HF, "models--google--siglip2-base-patch16-224")
 YOLOX_MODEL = os.path.join(HF, "models--yzd-v--DWPose")
 VIDEO = (".mp4", ".mov", ".webm", ".m4v", ".mkv")
 IMAGE = (".jpg", ".jpeg", ".png", ".webp", ".heic")
-UA = "visual-analyzer/1.0"
 DUP_PRINT = 0.40   # Vision feature-print distance: 0 = same file/video, 0.2-0.38 = same place/shoot, >=0.41 different (calibrated on 130 stock clips)
 JA = re.compile(r"[぀-ヿ一-鿿]")
 
@@ -141,27 +144,6 @@ def extract(path, dur, tmp, k=3):
     return out
 
 
-def pexels(url, tmp):
-    m = re.search(r"(\d{5,})/?$", url.split("?")[0])
-    if not m:
-        sys.exit(f"visual-analyzer: no Pexels id in {url}")
-    vid = m.group(1); got = []
-    for i in (2, 7, 12):
-        p = os.path.join(tmp, f"px{i}.jpeg")
-        try:
-            req = urllib.request.Request(f"https://images.pexels.com/videos/{vid}/pictures/preview-{i}.jpeg",
-                                         headers={"User-Agent": UA})
-            open(p, "wb").write(urllib.request.urlopen(req, timeout=20).read()); got.append((i, p))
-        except Exception:
-            pass
-    if not got:  # maybe a photo page
-        p = os.path.join(tmp, "photo.jpeg")
-        req = urllib.request.Request(f"https://images.pexels.com/photos/{vid}/pexels-photo-{vid}.jpeg?w=1280",
-                                     headers={"User-Agent": UA})
-        open(p, "wb").write(urllib.request.urlopen(req, timeout=20).read()); got = [(0, p)]
-    return vid, got
-
-
 def frame_facts(v, p):
     """Facts for one analysed frame from Vision (v) and YOLOX (p)."""
     W, H = v.get("w") or (p or {}).get("w", 1), v.get("h") or (p or {}).get("h", 1)
@@ -258,6 +240,8 @@ def summarize(rec):
     luma = round(float(np.median([x["luma"] for x in L])), 2) if L else 0
     ok = [x for x in L if x["luma"] >= 0.15] or L
     best = max(ok, key=lambda x: x["sharp"])["t"] if ok and rec["dur"] else None
+    if best is not None and rec.get("clip_start"):  # a cut from a longer video: in-point on the original's clock
+        best = round(best + rec["clip_start"], 2)
     tags = {}
     for f in F:
         for k, c in f["labels"].items():
@@ -318,11 +302,10 @@ def ask_vlm(recs, args):
                 mid[p] = r
             elif r["kind"] == "image":
                 mid[r["source"]] = r
-            elif r["kind"] == "pexels":
-                try:
-                    vid, got = pexels(r["source"], tmp); mid[got[len(got) // 2][1]] = r
-                except Exception:
-                    pass
+            elif r["kind"] == "frames":
+                imgs = frame_files(r["source"])
+                if imgs:
+                    mid[imgs[len(imgs) // 2]] = r
         A = jsonl([PY, "-I", VLM] + ([f"--expect={args.expect}"] if args.expect else []), list(mid))
         for p, r in mid.items():
             a = A.get(p)
@@ -340,14 +323,31 @@ def ask_vlm(recs, args):
             json.dump(r, open(cache_path(r["name"], r["source"]), "w"))
 
 
+def frame_files(d):
+    """Images of a frame-set folder (visual-fetch previews), in order."""
+    try:
+        meta = json.load(open(os.path.join(d, "source.json")))
+        return [os.path.join(d, f) for f in meta.get("files", []) if os.path.exists(os.path.join(d, f))]
+    except Exception:
+        return sorted(os.path.join(d, f) for f in os.listdir(d) if f.lower().endswith(IMAGE))
+
+
+def is_frameset(d):
+    try:
+        return json.load(open(os.path.join(d, "source.json"))).get("kind") == "frames"
+    except Exception:
+        return False
+
+
 def cache_path(name, src):
-    h = hashlib.sha1((src if src.startswith("http") else os.path.abspath(src)).encode()).hexdigest()[:8]
+    h = hashlib.sha1(os.path.abspath(src).encode()).hexdigest()[:8]
     return os.path.join(CACHE, re.sub(r"[^\w.@-]", "_", name)[:100] + f"-{h}.json")
 
 
 def cached(item, args):
     name, src, kind = item
-    key = src if kind == "pexels" else f"{os.path.abspath(src)}:{os.path.getsize(src)}:{int(os.path.getmtime(src))}"
+    stamp = os.path.join(src, "source.json") if kind == "frames" else src
+    key = f"{os.path.abspath(src)}:{os.path.getsize(stamp)}:{int(os.path.getmtime(stamp))}"
     cp = cache_path(name, src)
     if not args.force and os.path.exists(cp):
         rec = json.load(open(cp))
@@ -377,9 +377,12 @@ def analyse_all(items, args):
         for n, ((name, src, kind), key) in enumerate(todo):
             tmp = os.path.join(tmp0, str(n)); os.makedirs(tmp)
             try:
-                if kind == "pexels":
-                    vid, got = pexels(src, tmp); frames = [(float(i), p) for i, p in got]; dur = 0
-                    w, h = Image.open(frames[0][1]).size
+                if kind == "frames":
+                    imgs = frame_files(src)
+                    if not imgs:
+                        raise ValueError("empty frame folder")
+                    frames = [(float(i), p) for i, p in enumerate(imgs)]; dur = 0
+                    w, h = Image.open(imgs[0]).size
                     look = [{**look_stats(p, 0, tmp)[0], "t": t} for t, p in frames]
                 elif kind == "video":
                     w, h, dur = probe(src); op = one_pass(src, dur, tmp)
@@ -413,7 +416,13 @@ def analyse_all(items, args):
                     f["dof"] = None
                 F.append(f)
             orient = "landscape" if w > h * 1.1 else ("vertical" if h > w * 1.1 else "square")
-            rec = {"name": name, "source": src, "key": key, "kind": kind, "w": w, "h": h, "dur": round(dur, 2),
+            side = {}
+            try:  # sidecar from visual-fetch next to a fetched file (origin URL, clip offset)
+                side = json.load(open(os.path.join(os.path.dirname(src), "source.json"))) if kind != "frames" else \
+                    json.load(open(os.path.join(src, "source.json")))
+            except Exception:
+                pass
+            rec = {"origin": side.get("url"), "clip_start": side.get("clip_start"),"name": name, "source": src, "key": key, "kind": kind, "w": w, "h": h, "dur": round(dur, 2),
                    "orient": orient, "persons_engine": P is not None, "siglip": G is not None, "frames": F,
                    "look": look, "engine_version": ENGINE_VERSION,
                    "motion": {k: v for k, v in MO.get(src, {}).items() if k != "path"} or None}
@@ -432,12 +441,25 @@ def analyse_all(items, args):
     return [out[it[0]] for it in items if it[0] in out]
 
 
-def collect(targets):
+def collect(targets, full=False):
+    """Local items (name, abs path, kind). URLs are fetched to local files by fetch.py first."""
     items = []
     for t in targets:
-        if t.startswith("http"):
-            m = re.search(r"(\d{5,})/?$", t.split("?")[0])
-            items.append((f"pexels-{m.group(1) if m else 'x'}", t, "pexels"))
+        if re.match(r"https?://", t):
+            sys.path.insert(0, HERE)
+            import fetch as fetcher
+            try:
+                d, meta = fetcher.fetch(t, full)
+            except fetcher.FetchError as e:
+                print(f"visual-analyzer: can't fetch {t}: {e}", file=sys.stderr); continue
+            name = os.path.basename(d)
+            if meta["kind"] == "frames":
+                items.append((name, os.path.abspath(d), "frames"))
+            else:
+                f = os.path.join(d, meta["files"][0])
+                items.append((name + os.path.splitext(f)[1], os.path.abspath(f), meta["kind"]))
+        elif os.path.isdir(t) and is_frameset(t):
+            items.append((os.path.basename(os.path.abspath(t)), os.path.abspath(t), "frames"))
         elif os.path.isdir(t):
             for f in sorted(os.listdir(t)):
                 if f.lower().endswith(VIDEO + IMAGE) and not f.startswith("."):
@@ -477,10 +499,11 @@ def main():
     ap.add_argument("--ask", action="store_true", help="also ask the local VLM (Qwen3-VL-2B, GPU, ~2.5 s/clip): "
                     "one-line caption + place. Cached per clip.")
     ap.add_argument("--expect", help="with --ask: region the footage must be from (e.g. japan) -> WRONG-PLACE? flag")
+    ap.add_argument("--full", action="store_true", help="URLs: download whole videos (default: previews / 8 s cut)")
     ap.add_argument("--force", action="store_true", help="ignore cache")
     ap.add_argument("--json", action="store_true", help="print the summary JSON instead of the line")
     args = ap.parse_args()
-    recs = analyse_all(collect(args.targets), args)
+    recs = analyse_all(collect(args.targets, args.full), args)
     if args.ask:
         ask_vlm(recs, args)
     for r in recs:
@@ -488,7 +511,7 @@ def main():
     if not args.no_dups:
         lib = {r["source"]: r for r in recs}
         dirs = {os.path.abspath(t) for t in args.targets if os.path.isdir(t)}
-        dirs |= {os.path.abspath(os.path.dirname(r["source"])) for r in recs if r["kind"] != "pexels"}
+        dirs |= {os.path.abspath(os.path.dirname(r["source"])) for r in recs if r["kind"] != "frames"}
         dirs |= {os.path.abspath(d) for d in args.lib if d != "all"}
         for cp in glob.glob(os.path.join(CACHE, "*.json")):
             try:
@@ -497,7 +520,7 @@ def main():
                 continue
             if o.get("source") in lib:
                 continue
-            if "all" in args.lib or (o.get("kind") != "pexels" and os.path.dirname(os.path.abspath(o["source"])) in dirs):
+            if "all" in args.lib or (o.get("kind") in ("video", "image") and os.path.dirname(os.path.abspath(o["source"])) in dirs):
                 lib[o["source"]] = o
         for r in recs:
             r["dups"] = find_dups(r, lib.values())
