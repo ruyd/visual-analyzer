@@ -17,6 +17,11 @@ NEG = ["an aerial drone view", "a city skyline", "a large crowd seen from above"
        "a professional advertisement of a model posing alone", "an empty street", "a landscape with no people",
        "an empty interior", "a close-up of an insect", "a timelapse of a city",
        "tourists in front of a famous building, seen from far away", "a building exterior"]
+# ad polish: separate softmax (ad vs casual). High on hired-model / commercial looks, also on staged cosplay.
+AD = ["a professional commercial shoot with a hired model",
+      "a cinematic advertisement with perfect lighting and an empty set", "a fashion photo shoot"]
+CASUAL = ["a casual video taken by a visitor", "an amateur smartphone video with other people around",
+          "a candid snapshot of everyday life"]
 SHORT = {"a candid phone video of people nearby at eye level": "people at eye level",
          "a close-up of a person doing something, filmed by a traveler": "person close-up",
          "a close-up of hands doing something": "hands close-up",
@@ -36,8 +41,9 @@ def main():
     m = AutoModel.from_pretrained(M, dtype=torch.float32).eval(); pr = AutoProcessor.from_pretrained(M)
     feat = lambda o: o if torch.is_tensor(o) else o.pooler_output
     with torch.no_grad():
-        t = pr(text=POS + NEG, padding="max_length", max_length=64, return_tensors="pt")
-        T = torch.nn.functional.normalize(feat(m.get_text_features(**t)), dim=-1)
+        t = pr(text=POS + NEG + AD + CASUAL, padding="max_length", max_length=64, return_tensors="pt")
+        TT = torch.nn.functional.normalize(feat(m.get_text_features(**t)), dim=-1)
+        n = len(POS + NEG); T, TA = TT[:n], TT[n:]
         scale = m.logit_scale.exp()
         paths = sys.argv[1:] or [l.strip() for l in sys.stdin if l.strip()]
         for p in paths:
@@ -47,10 +53,12 @@ def main():
                 print(json.dumps({"path": p, "error": "unreadable"}), flush=True); continue
             e = torch.nn.functional.normalize(feat(m.get_image_features(pixel_values=x)), dim=-1)
             pr_ = torch.softmax((e @ T.T)[0] * scale, 0)
+            pa = torch.softmax((e @ TA.T)[0] * scale, 0)
             top = int(pr_.argmax()); lab = (POS + NEG)[top]
             print(json.dumps({"path": p, "pov": round(float(pr_[:len(POS)].sum()), 3),
                               "shot": SHORT.get(lab, lab.replace("a ", "").replace("an ", "")),
-                              "shot_p": round(float(pr_[top]), 3)}), flush=True)
+                              "shot_p": round(float(pr_[top]), 3), "ad": round(float(pa[:len(AD)].sum()), 3)}),
+                  flush=True)
 
 
 if __name__ == "__main__":

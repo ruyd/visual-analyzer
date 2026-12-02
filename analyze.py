@@ -19,6 +19,8 @@ VISION_SRC, VISION_BIN = os.path.join(KIT, "vision.swift"), os.path.join(KIT, "v
 PERSONS = os.path.join(KIT, "persons.py")
 SIGLIP = os.path.join(KIT, "siglip.py")
 VLM = os.path.join(KIT, "vlm.py")
+MOTION = os.path.join(KIT, "motion.py")
+ENGINE_VERSION = 2   # bump when per-frame facts change: cached clips are re-analysed
 PY = os.path.expanduser(os.environ.get("VISUAL_ANALYZER_PY", "~/.venvs/visual-analyzer/bin/python"))
 HF = os.path.expanduser("~/.cache/huggingface/hub")
 VLM_MODEL = os.path.join(HF, "models--mlx-community--Qwen3-VL-2B-Instruct-4bit")
@@ -169,12 +171,29 @@ def frame_facts(v, p):
     else:
         hs = sorted((b["b"][3] for b in v.get("humans", [])), reverse=True)
     faces = sorted((f["b"][2] * f["b"][3] for f in v.get("faces", [])), reverse=True)
+    big = None
+    if p is not None and p.get("persons"):
+        big = max(p["persons"], key=lambda d: d["b"][3] - d["b"][1])["b"]
     text = " ".join(t["s"] for t in v.get("text", []) if t.get("c", 0) >= 0.3)
     return {"persons": len(hs), "big": sum(x >= 0.25 for x in hs), "max_body": round(hs[0], 3) if hs else 0,
             "faces": len(faces), "max_face": round(faces[0], 4) if faces else 0, "labels": labels,
             "text": text[:200], "ja_chars": len(JA.findall(text)),
             "latin_words": len(re.findall(r"[A-Za-z]{3,}", text)), "aesthetic": v.get("aesthetic"),
-            "print": v.get("print")}
+            "print": v.get("print"), "big_box": big}
+
+
+def dof_ratio(img_path, box):
+    """Sharpness inside the biggest person box / outside it (>~1.8 = shallow depth of field, a lens look)."""
+    from PIL import Image
+    if not box:
+        return None
+    g = np.asarray(Image.open(img_path).convert("L"), np.float32)
+    lap = np.abs(g[1:-1, 1:-1] * 4 - g[:-2, 1:-1] - g[2:, 1:-1] - g[1:-1, :-2] - g[1:-1, 2:])
+    x1, y1, x2, y2 = [int(max(0, c)) - 1 for c in box]
+    m = np.zeros(lap.shape, bool); m[max(0, y1):max(0, y2), max(0, x1):max(0, x2)] = True
+    if m.sum() < 500 or (~m).sum() < 500:
+        return None
+    return round(float(lap[m].mean() / (lap[~m].mean() + 1e-3)), 2)
 
 
 def pov_score(F):
@@ -209,6 +228,23 @@ def summarize(rec):
     if sig:  # SigLIP2 zero-shot: 21/25 vs 18/25 for the people-count rule
         pov = round(float(np.median([f["sig_pov"] for f in sig])), 2)
         shots = [f["sig_shot"] for f in sig]; why = max(set(shots), key=shots.count)
+    mo = rec.get("motion") or {}
+    jit = mo.get("jitter")
+    cam = None
+    if jit is not None:
+        cam = ("handheld" if jit >= 0.15 else "steady-handheld" if jit >= 0.05 else
+               "static" if mo.get("speed", 0) < 0.3 else "smooth")
+    med_persons = np.median([f["persons"] for f in F]) if F else 0
+    ads = [f["sig_ad"] for f in F if f.get("sig_ad") is not None]
+    dofs = [f["dof"] for f in F if f.get("dof")]
+    ad = round(float(np.median(ads)), 2) if ads else None
+    dof = round(float(np.median(dofs)), 2) if dofs else None
+    polished = ad is not None and ad >= 0.6   # dof alone fires on statues against the sky: info only
+    ad_look = bool(polished and 1 <= med_persons <= 1 and (jit is None or jit < 0.15))
+    if cam == "handheld" and med_persons >= 1 and not ad_look and pov < 0.6:
+        pov, why = 0.6, "handheld among people"     # phone in hand + people in frame: traveler evidence
+    if ad_look:
+        pov, why = min(pov, 0.3), "ad look: polished lone subject, steady camera"
     persons = int(max(f["persons"] for f in F)) if F else 0
     maxb = max((f["max_body"] for f in F), default=0); maxf = max((f["max_face"] for f in F), default=0)
     kids = [(f["labels"].get("child", 0) + f["labels"].get("teen", 0) * 0.5, f["labels"].get("adult", 0)) for f in F]
@@ -227,7 +263,8 @@ def summarize(rec):
         for k, c in f["labels"].items():
             if k not in ("outdoor", "structure", "people", "adult", "sky", "land", "material"):
                 tags[k] = tags.get(k, 0) + c
-    rec["summary"] = {"pov": pov, "pov_why": why, "pov_rule": pov_rule, "persons": persons, "max_body": maxb, "max_face": maxf,
+    rec["summary"] = {"pov": pov, "pov_why": why, "pov_rule": pov_rule, "cam": cam, "jitter": jit,
+                      "cam_speed": mo.get("speed"), "fps": mo.get("fps"), "ad": ad, "dof": dof, "ad_look": ad_look, "persons": persons, "max_body": maxb, "max_face": maxf,
                       "solo_kid": bool(solo_kid), "child_score": round(kid, 2), "script": script, "dark_pct": dark,
                       "sat": sat, "luma": luma, "orient": rec["orient"], "best_in": best,
                       "tags": [k for k, _ in sorted(tags.items(), key=lambda x: -x[1])[:4]]}
@@ -243,12 +280,16 @@ def line(rec):
     if s["sat"] < 0.15: flags.append("DULL")
     if s["orient"] != "landscape": flags.append(s["orient"].upper())
     if s.get("wrong_place"): flags.append(f"WRONG-PLACE? ({s['place']})")
+    if s.get("ad_look"): flags.append("AD-LOOK")
     dup = ",".join(d["name"] + ("(=same)" if d["dist"] < 0.05 else f"(~{d['dist']:.2f})") for d in rec.get("dups", [])) or "none"
     pov = "pov" if s["pov"] >= 0.5 else ("impersonal" if s["persons"] else "no-people")
     if s["pov"] < 0.5 and s.get("pov_rule", 0) >= 0.5:
         flags.append("RULE-SAYS-POV")
     return (f"{rec['name'][:44]} | {pov} {s['pov']:.2f} ({s['pov_why']}) | people {s['persons']}, body {s['max_body']*100:.0f}%,"
-            f" face {s['max_face']*100:.1f}% | text {s['script']} | dark {s['dark_pct']}% sat {s['sat']} luma {s['luma']}"
+            f" face {s['max_face']*100:.1f}%"
+            + (f" | cam {s['cam']} {s['jitter']:.2f}" if s.get("cam") else "")
+            + (f" | polish {s['ad']:.2f}" + (f" dof {s['dof']:.1f}" if s.get('dof') else "") if s.get("ad") is not None else "")
+            + f" | text {s['script']} | dark {s['dark_pct']}% sat {s['sat']} luma {s['luma']}"
             + (f" | in {s['best_in']}s" if s["best_in"] is not None else "")
             + f" | dup: {dup} | {','.join(s['tags'])}" + (" | " + " ".join(flags) if flags else "")
             + (f" | \"{s['caption'][:90]}\"" if s.get("caption") else ""))
@@ -310,7 +351,9 @@ def cached(item, args):
     cp = cache_path(name, src)
     if not args.force and os.path.exists(cp):
         rec = json.load(open(cp))
-        if rec.get("key") == key and rec.get("persons_engine") == (not args.no_persons and os.path.isdir(YOLOX_MODEL) and os.path.exists(PY)) \
+        if rec.get("key") == key and rec.get("engine_version") == ENGINE_VERSION \
+                and (rec.get("motion") is not None or kind != "video" or args.no_motion) \
+                and rec.get("persons_engine") == (not args.no_persons and os.path.isdir(YOLOX_MODEL) and os.path.exists(PY)) \
                 and rec.get("siglip", False) == (not args.no_siglip and os.path.isdir(SIGLIP_MODEL) and os.path.exists(PY)):
             return key, rec
     return key, None
@@ -321,7 +364,10 @@ def analyse_all(items, args):
     out, todo = {}, []
     for it in items:
         key, rec = cached(it, args)
-        if rec: out[it[0]] = rec
+        if rec:  # re-score from the stored facts, so rule changes apply without re-analysis
+            keep = {k: rec["summary"][k] for k in ("place", "caption", "expect", "wrong_place") if k in rec["summary"]}
+            summarize(rec); rec["summary"].update(keep)
+            out[it[0]] = rec
         else: todo.append((it, key))
     if not todo:
         return [out[it[0]] for it in items]
@@ -352,19 +398,35 @@ def analyse_all(items, args):
              if not args.no_persons and os.path.exists(PY) and os.path.isdir(YOLOX_MODEL) else None)
         G = (jsonl([PY, "-I", SIGLIP], paths)
              if not args.no_siglip and os.path.exists(PY) and os.path.isdir(SIGLIP_MODEL) else None)
+        vids = [j[1] for j in jobs if j[2] == "video"]
+        MO = jsonl([PY, "-I", MOTION], vids) if vids and os.path.exists(PY) and not args.no_motion else {}
         os.makedirs(CACHE, exist_ok=True)
         for name, src, kind, key, w, h, dur, frames, look in jobs:
             F = []
             for t, p in frames:
                 f = frame_facts(V.get(p, {}), (P or {}).get(p) if P is not None else None); f["t"] = t
                 if G is not None and "pov" in G.get(p, {}):
-                    f["sig_pov"], f["sig_shot"] = G[p]["pov"], G[p]["shot"]
+                    f["sig_pov"], f["sig_shot"], f["sig_ad"] = G[p]["pov"], G[p]["shot"], G[p].get("ad")
+                try:
+                    f["dof"] = dof_ratio(p, f.get("big_box"))
+                except Exception:
+                    f["dof"] = None
                 F.append(f)
             orient = "landscape" if w > h * 1.1 else ("vertical" if h > w * 1.1 else "square")
             rec = {"name": name, "source": src, "key": key, "kind": kind, "w": w, "h": h, "dur": round(dur, 2),
                    "orient": orient, "persons_engine": P is not None, "siglip": G is not None, "frames": F,
-                   "look": look}
+                   "look": look, "engine_version": ENGINE_VERSION,
+                   "motion": {k: v for k, v in MO.get(src, {}).items() if k != "path"} or None}
             summarize(rec)
+            try:  # keep earlier VLM answers (place, caption) across re-analysis of the same file
+                old = json.load(open(cache_path(name, src)))
+                if old.get("key") == key and old.get("vlm"):
+                    rec["vlm"] = old["vlm"]
+                    for k in ("place", "caption", "expect", "wrong_place"):
+                        if k in old.get("summary", {}):
+                            rec["summary"][k] = old["summary"][k]
+            except Exception:
+                pass
             json.dump(rec, open(cache_path(name, src), "w"))
             out[name] = rec
     return [out[it[0]] for it in items if it[0] in out]
@@ -410,6 +472,7 @@ def main():
     ap.add_argument("--lib", action="append", default=[], help="extra folder(s) whose analysed clips are checked "
                     "for duplicates (target folders always are); 'all' = every clip in the cache")
     ap.add_argument("--no-siglip", action="store_true", help="POV from the people-count rule only (no SigLIP2)")
+    ap.add_argument("--no-motion", action="store_true", help="skip camera-motion analysis (videos)")
     ap.add_argument("--no-dups", action="store_true")
     ap.add_argument("--ask", action="store_true", help="also ask the local VLM (Qwen3-VL-2B, GPU, ~2.5 s/clip): "
                     "one-line caption + place. Cached per clip.")

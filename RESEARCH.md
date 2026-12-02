@@ -68,6 +68,31 @@ Qwen3-VL-2B 4-bit (Apache) instead of SmolVLM2/Moondream2: the only small VLM wi
 | One-line caption | Accurate and specific ("vendor places takoyaki on a hot grill", "high-angle view of a crowded intersection"); names landmarks it knows |
 | "Could a tourist with a phone film this at eye level?" | Useless: yes on 26/29, including drone and aerial shots. Dropped |
 
+## Motion + ad polish (1 Dec, no download)
+
+**Motion** (`engines/motion.py`, OpenCV LK flow → similarity transform per frame, 8 s from the clip's middle at
+320 px, ~1.6 s/clip): hand shake = RMS of the camera path minus its 0.5 s moving average, % of frame width.
+On 91 library videos it sorts cleanly: drones, timelapses, tripod and gimbal shots < 0.03; every handheld POV pass
+0.19–0.79 (Shinsekai 0.21, temple stairs 0.19, temizu 0.21, takoyaki 0.56, Nara deer 0.59, cosplay 0.79). Ruy's
+Dotonbori fail is gimbal-smooth (0.026); the kimono ad 0.10. Phones stabilise, so "smooth" is not proof of a pro
+rig, but "handheld" is strong traveler evidence. Rule: handheld + people in frame → POV ≥ 0.6.
+
+**Ad polish:** SigLIP "commercial shoot / hired model / fashion shoot" vs "casual visitor video" gives kimono ad 0.90
+and cosplay 0.92 (both polished: true), candid clips ≤ 0.1. Depth of field (Laplacian inside the biggest person box /
+outside) gives kimono 2.8, cosplay 1.9, candid 0.4–1.6, but also fires on statues against the sky (Ushiku Daibutsu
+2.7–13.9), so it is info only. What separates the ad from the cosplay is Ruy's own tell: unarranged life in frame and
+a phone in hand. Rule: AD-LOOK = polish ≥ 0.6 + one person + camera not handheld → POV ≤ 0.3. Library: AD-LOOK on the
+kimono ad only (130 clips).
+
+| POV on the 25 judged clips | |
+|---|---|
+| people-count rules | 18/25 |
+| SigLIP2 | 21/25 |
+| **SigLIP2 + handheld + AD-LOOK** | **24/25**: only the taxi backseat stays wrong (0.38, smooth car ride, driver's back) |
+
+Caveat: both rules were set on these same 25 clips and AD-LOOK rests on one confirmed ad. Re-check on the next
+batch Ruy judges before trusting the 24/25.
+
 ## Recommendation
 
 1. **Use `visual-analyze`** as the first pass: it costs ~40 tokens per clip instead of a contact sheet. Trust people
