@@ -84,7 +84,3 @@ Missing engines are skipped (the line says less). Needs ffmpeg/ffprobe and Xcode
 
 Env overrides: `VISUAL_ANALYZER_PY` (python with the engines), `VISUAL_ANALYZER_CACHE`.
 
-## Accuracy and research
-
-`RESEARCH.md`: options compared (Apple Vision, YOLOX, CLIP-H, SigLIP2, small VLMs), measurements on 25 labelled clips
-and 130 library clips, what each engine is good and bad at.
